@@ -1,18 +1,27 @@
 package com.aryanmaheshwari.taskmanager.ui.activity
 
 import android.app.DatePickerDialog
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.core.widget.addTextChangedListener
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.aryanmaheshwari.taskmanager.R
+import com.aryanmaheshwari.taskmanager.data.local.ChecklistItem
 import com.aryanmaheshwari.taskmanager.data.local.Task
+import com.aryanmaheshwari.taskmanager.data.local.TaskPriority
 import com.aryanmaheshwari.taskmanager.databinding.ActivityAddEditBinding
+import com.aryanmaheshwari.taskmanager.ui.adapter.SubtaskAdapter
 import com.aryanmaheshwari.taskmanager.ui.viewmodel.TaskViewModel
+import com.aryanmaheshwari.taskmanager.utils.SubtaskIntentHelper
+import com.aryanmaheshwari.taskmanager.utils.SubtaskLegacyHelper
+import com.aryanmaheshwari.taskmanager.utils.TaskDateClassifier
 import com.aryanmaheshwari.taskmanager.utils.setClickFeedback
 import com.aryanmaheshwari.taskmanager.utils.setCardFeedback
 import com.aryanmaheshwari.taskmanager.utils.setIconButtonFeedback
@@ -27,11 +36,20 @@ class AddEditTaskActivity : AppCompatActivity() {
     private lateinit var binding: ActivityAddEditBinding
     private val viewModel: TaskViewModel by viewModels()
     private var taskId = 0
+    private var editingTask: Task? = null
 
     // Selected metadata states
     private var selectedPriority: String? = TaskPriorityResolver.DEFAULT_PRIORITY
     private var selectedCategory: String? = null
     private var selectedDueDate: String? = null
+    private var selectedDueDateMillis: Long? = null
+
+    // Interactive Subtasks state
+    private lateinit var subtaskAdapter: SubtaskAdapter
+    private val draftSubtasks = mutableListOf<ChecklistItem>()
+    private var nextDraftId = -1
+    private var legacyFallbackChecked = false
+    private var pendingLegacyChecklist: List<String> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,15 +70,25 @@ class AddEditTaskActivity : AppCompatActivity() {
         // 1. Back Navigation
         binding.btnBack.setOnClickListener { finish() }
 
+        // 1b. Setup Interactive Subtasks RecyclerView & inline add controls
+        setupSubtasksSection()
+
         // 2. Load Task details (if editing) or Prefill
         val task = intent.getSerializableExtra("task") as? Task
+        editingTask = task
         task?.let {
             taskId = it.id
             binding.etTitle.setText(it.title)
             
             // Parse existing task metadata from description
             val parsed = parseTaskDescription(it.description)
-            binding.etDescription.setText(parsed.cleanDescription)
+            val legacyExtraction = SubtaskLegacyHelper.extractLegacyChecklist(parsed.cleanDescription)
+            if (legacyExtraction.hasLegacyChecklist) {
+                pendingLegacyChecklist = legacyExtraction.checklistItems
+                binding.etDescription.setText(legacyExtraction.cleanDescription)
+            } else {
+                binding.etDescription.setText(parsed.cleanDescription)
+            }
             
             selectedCategory = parsed.category
             if (selectedCategory != null) {
@@ -68,14 +96,29 @@ class AddEditTaskActivity : AppCompatActivity() {
                 binding.tvSelectedCategory.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             }
             
-            selectedDueDate = parsed.dueDate
+            selectedDueDateMillis = it.dueDateMillis
+                ?: TaskDateClassifier.parseAbsoluteDueDate(it.dueDateLabel)
+                ?: TaskDateClassifier.parseAbsoluteDueDate(parsed.dueDate)
+            selectedDueDate = when {
+                selectedDueDateMillis != null -> SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+                    .format(java.util.Date(selectedDueDateMillis!!))
+                !it.dueDateLabel.isNullOrBlank() -> it.dueDateLabel
+                else -> parsed.dueDate
+            }
             if (selectedDueDate != null) {
                 binding.tvSelectedDueDate.text = selectedDueDate
                 binding.tvSelectedDueDate.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             }
             
-            selectedPriority = parsed.priority?.uppercase()
+            selectedPriority = if (it.priority != TaskPriority.LOW) {
+                TaskPriority.toLabel(it.priority)
+            } else {
+                parsed.priority?.uppercase()
+            }
             selectPriority(selectedPriority)
+
+            // Observe Room-backed subtasks for existing task (prefer Room rows; conservative fallback once)
+            observeExistingSubtasks(taskId)
 
             // Setup Delete Task trigger shown on Screen C
             binding.btnDelete.visibility = View.VISIBLE
@@ -87,12 +130,46 @@ class AddEditTaskActivity : AppCompatActivity() {
         } ?: run {
             val prefillTitle = intent.getStringExtra("prefill_title")
             val prefillDesc = intent.getStringExtra("prefill_description")
+            val prefillTexts = intent.getStringArrayListExtra(SubtaskIntentHelper.EXTRA_PREFILL_CHECKLIST_TEXTS)
+            val prefillChecked = intent.getBooleanArrayExtra(SubtaskIntentHelper.EXTRA_PREFILL_CHECKLIST_CHECKED)
+
+            val refinedSubtasks = SubtaskIntentHelper.fromRefineExtras(prefillTexts, prefillChecked)
+
             if (!prefillTitle.isNullOrBlank()) {
                 binding.etTitle.setText(prefillTitle)
                 val parsed = parseTaskDescription(prefillDesc ?: "")
-                binding.etDescription.setText(parsed.cleanDescription)
+                val legacyExtraction = SubtaskLegacyHelper.extractLegacyChecklist(parsed.cleanDescription)
+                if (refinedSubtasks.isNotEmpty()) {
+                    binding.etDescription.setText(
+                        if (legacyExtraction.hasLegacyChecklist) legacyExtraction.cleanDescription
+                        else parsed.cleanDescription
+                    )
+                    draftSubtasks.addAll(refinedSubtasks)
+                    nextDraftId = -(draftSubtasks.size + 1)
+                } else if (legacyExtraction.hasLegacyChecklist) {
+                    binding.etDescription.setText(legacyExtraction.cleanDescription)
+                    legacyExtraction.checklistItems.forEachIndexed { idx, text ->
+                        draftSubtasks.add(
+                            ChecklistItem(
+                                id = nextDraftId--,
+                                taskId = 0,
+                                text = text,
+                                isChecked = false,
+                                position = idx
+                            )
+                        )
+                    }
+                } else {
+                    binding.etDescription.setText(parsed.cleanDescription)
+                }
+
                 selectedCategory = parsed.category
                 selectedDueDate = parsed.dueDate
+                selectedDueDateMillis = TaskDateClassifier.parseDueDateAtCreation(parsed.dueDate)
+                if (selectedDueDateMillis != null) {
+                    selectedDueDate = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+                        .format(java.util.Date(selectedDueDateMillis!!))
+                }
                 selectedPriority = parsed.priority?.uppercase()
                 
                 if (selectedCategory != null) {
@@ -105,9 +182,14 @@ class AddEditTaskActivity : AppCompatActivity() {
                 }
                 selectPriority(selectedPriority)
             } else {
+                if (refinedSubtasks.isNotEmpty()) {
+                    draftSubtasks.addAll(refinedSubtasks)
+                    nextDraftId = -(draftSubtasks.size + 1)
+                }
                 selectedPriority = TaskPriorityResolver.DEFAULT_PRIORITY
                 selectPriority(selectedPriority)
             }
+            renderDraftSubtasks()
         }
 
         // 3. Setup Character Counters and Validation
@@ -152,16 +234,20 @@ class AddEditTaskActivity : AppCompatActivity() {
 
         // 6. Setup Due Date Picker Dialog
         binding.cardDueDateSelector.setOnClickListener {
-            val calendar = Calendar.getInstance()
+            val calendar = Calendar.getInstance().apply {
+                selectedDueDateMillis?.let { timeInMillis = it }
+            }
             val datePickerDialog = DatePickerDialog(
                 this,
                 { _, year, month, dayOfMonth ->
                     val selectedCal = Calendar.getInstance().apply {
-                        set(year, month, dayOfMonth)
+                        set(year, month, dayOfMonth, 0, 0, 0)
+                        set(Calendar.MILLISECOND, 0)
                     }
                     val sdf = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
                     val formatted = sdf.format(selectedCal.time)
                     selectedDueDate = formatted
+                    selectedDueDateMillis = selectedCal.timeInMillis
                     binding.tvSelectedDueDate.text = formatted
                     binding.tvSelectedDueDate.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
                 },
@@ -171,6 +257,7 @@ class AddEditTaskActivity : AppCompatActivity() {
             )
             datePickerDialog.setButton(DatePickerDialog.BUTTON_NEUTRAL, "Clear") { _, _ ->
                 selectedDueDate = null
+                selectedDueDateMillis = null
                 binding.tvSelectedDueDate.text = "Select date"
                 binding.tvSelectedDueDate.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
             }
@@ -188,13 +275,190 @@ class AddEditTaskActivity : AppCompatActivity() {
             }
             binding.tilTitle.error = null
 
+            // Capture any typed but unsubmitted subtask text on Save
+            val pendingSubtaskText = binding.etNewSubtask.text?.toString()?.trim().orEmpty()
+            if (taskId == 0 && pendingSubtaskText.isNotEmpty()) {
+                handleAddSubtask(pendingSubtaskText)
+                binding.etNewSubtask.text?.clear()
+            }
+
             // Construct DB description containing parsed tags
             val fullDescription = buildTaskDescription(userDescription, selectedPriority, selectedCategory, selectedDueDate)
 
-            val newTask = Task(taskId, title, fullDescription)
-            if (taskId == 0) viewModel.insert(newTask) else viewModel.update(newTask)
-            finish()
+            val now = System.currentTimeMillis()
+            val resolvedPriorityInt = TaskPriority.fromLabel(
+                TaskPriorityResolver.resolvePriority(selectedPriority, null)
+            )
+            val resolvedDueMillis = selectedDueDateMillis
+                ?: TaskDateClassifier.parseAbsoluteDueDate(selectedDueDate)
+            val resolvedDueLabel = if (resolvedDueMillis == null) {
+                selectedDueDate?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+
+            val newTask = editingTask?.copy(
+                title = title,
+                description = fullDescription,
+                priority = resolvedPriorityInt,
+                dueDateMillis = resolvedDueMillis,
+                dueDateLabel = resolvedDueLabel,
+                updatedAt = now
+            ) ?: Task(
+                id = taskId,
+                title = title,
+                description = fullDescription,
+                priority = resolvedPriorityInt,
+                dueDateMillis = resolvedDueMillis,
+                dueDateLabel = resolvedDueLabel,
+                createdAt = now,
+                updatedAt = now
+            )
+            if (taskId == 0) {
+                if (draftSubtasks.isEmpty()) {
+                    viewModel.insert(newTask)
+                    finish()
+                } else {
+                    binding.btnSave.isEnabled = false
+                    viewModel.insertWithSubtasks(newTask, draftSubtasks.toList()) { success ->
+                        if (success) {
+                            finish()
+                        } else {
+                            binding.btnSave.isEnabled = true
+                            Toast.makeText(this, "Failed to save task and subtasks", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } else {
+                binding.btnSave.isEnabled = false
+                binding.etNewSubtask.text?.clear()
+                viewModel.updateWithOptionalSubtask(newTask, pendingSubtaskText) {
+                    finish()
+                }
+            }
         }
+    }
+
+    // ---------- Interactive Subtasks Helpers ----------
+
+    private fun setupSubtasksSection() {
+        subtaskAdapter = SubtaskAdapter(
+            onToggle = { item, isChecked ->
+                if (taskId > 0) {
+                    viewModel.toggleSubtask(item.id, isChecked)
+                } else {
+                    val idx = draftSubtasks.indexOfFirst { it.id == item.id }
+                    if (idx != -1) {
+                        draftSubtasks[idx] = draftSubtasks[idx].copy(isChecked = isChecked)
+                        renderDraftSubtasks()
+                    }
+                }
+            },
+            onDelete = { item ->
+                if (taskId > 0) {
+                    viewModel.deleteSubtask(item)
+                } else {
+                    draftSubtasks.removeAll { it.id == item.id }
+                    // Re-normalize sequential positions in draft list
+                    draftSubtasks.forEachIndexed { index, current ->
+                        if (current.position != index) {
+                            draftSubtasks[index] = current.copy(position = index)
+                        }
+                    }
+                    renderDraftSubtasks()
+                }
+            }
+        )
+
+        binding.rvSubtasks.layoutManager = LinearLayoutManager(this)
+        binding.rvSubtasks.adapter = subtaskAdapter
+
+        binding.btnAddSubtask.setIconButtonFeedback()
+        binding.btnAddSubtask.setOnClickListener {
+            val text = binding.etNewSubtask.text?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                handleAddSubtask(text)
+                binding.etNewSubtask.text?.clear()
+            }
+        }
+
+        binding.etNewSubtask.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                val text = binding.etNewSubtask.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    handleAddSubtask(text)
+                    binding.etNewSubtask.text?.clear()
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun handleAddSubtask(text: String) {
+        if (taskId > 0) {
+            viewModel.addSubtask(taskId, text)
+        } else {
+            draftSubtasks.add(
+                ChecklistItem(
+                    id = nextDraftId--,
+                    taskId = 0,
+                    text = text,
+                    isChecked = false,
+                    position = draftSubtasks.size
+                )
+            )
+            renderDraftSubtasks()
+        }
+    }
+
+    private fun observeExistingSubtasks(existingTaskId: Int) {
+        viewModel.getChecklistItems(existingTaskId).observe(this) { items ->
+            if (!legacyFallbackChecked) {
+                legacyFallbackChecked = true
+                if (items.isEmpty() && pendingLegacyChecklist.isNotEmpty()) {
+                    viewModel.importLegacySubtasksIfEmpty(existingTaskId, pendingLegacyChecklist)
+                    pendingLegacyChecklist = emptyList()
+                    return@observe
+                }
+                pendingLegacyChecklist = emptyList()
+            }
+            subtaskAdapter.submitList(items.map { it.copy() })
+            updateSubtaskProgressUI(items)
+        }
+    }
+
+    private fun renderDraftSubtasks() {
+        subtaskAdapter.submitList(draftSubtasks.map { it.copy() })
+        updateSubtaskProgressUI(draftSubtasks)
+    }
+
+    private fun updateSubtaskProgressUI(items: List<ChecklistItem>) {
+        val total = items.size
+        if (total == 0) {
+            binding.rvSubtasks.visibility = View.GONE
+            binding.tvSubtaskProgress.visibility = View.GONE
+            binding.progressSubtasks.visibility = View.GONE
+            return
+        }
+
+        val completed = items.count { it.isChecked }
+        val allDone = completed >= total
+
+        binding.rvSubtasks.visibility = View.VISIBLE
+        binding.tvSubtaskProgress.visibility = View.VISIBLE
+        binding.progressSubtasks.visibility = View.VISIBLE
+
+        binding.tvSubtaskProgress.text = "$completed/$total done"
+        binding.progressSubtasks.max = total
+        binding.progressSubtasks.progress = completed
+
+        val fgColor = ContextCompat.getColor(this, if (allDone) R.color.success else R.color.primary)
+        val bgColor = ContextCompat.getColor(this, if (allDone) R.color.success_container else R.color.primary_light)
+        binding.tvSubtaskProgress.setTextColor(fgColor)
+        binding.tvSubtaskProgress.backgroundTintList = ColorStateList.valueOf(bgColor)
+        binding.progressSubtasks.progressTintList = ColorStateList.valueOf(fgColor)
     }
 
     // ---------- Helper Methods ----------

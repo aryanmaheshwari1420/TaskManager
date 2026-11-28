@@ -32,4 +32,23 @@ interface TaskDao {
 
     @Query("SELECT COUNT(*) FROM task_table WHERE title = :title")
     suspend fun countByTitle(title: String): Int
+
+    @Query("SELECT * FROM task_table WHERE id = :taskId LIMIT 1")
+    suspend fun getTaskByIdSync(taskId: Int): Task?
+
+    @Query(
+        """
+        UPDATE task_table
+        SET isCompleted = :isCompleted,
+            completedAt = :completedAt,
+            updatedAt = :updatedAt
+        WHERE id = :taskId
+        """
+    )
+    suspend fun updateTaskCompletion(
+        taskId: Int,
+        isCompleted: Boolean,
+        completedAt: Long?,
+        updatedAt: Long
+    ): Int
 }

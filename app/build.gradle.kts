@@ -67,9 +67,9 @@ android {
         ?: System.getenv("GITHUB_RUN_NUMBER")?.let { baseVersionCode + it.toInt() }
         ?: baseVersionCode
 
-    val computedVersionName = project.findProperty("versionName")?.toString()
-        ?: System.getenv("VERSION_NAME")
-        ?: "1.0.10"
+    val computedVersionName = project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: "2.0.0"
 
     defaultConfig {
         applicationId = "com.aryanmaheshwari.taskmanager"
@@ -85,6 +85,10 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    sourceSets {
+        getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
 
     signingConfigs {
@@ -147,6 +151,10 @@ android {
     }
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
@@ -170,6 +178,7 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("androidx.cardview:cardview:1.0.0")

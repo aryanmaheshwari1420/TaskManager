@@ -49,6 +49,8 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
     companion object {
         const val TAG = "AiTaskGeneratorBottomSheet"
         private const val PERMISSION_REQUEST_CODE = 42
+        private const val PREFS_PRIVACY = "privacy_prefs"
+        private const val KEY_VOICE_NOTICE_ACCEPTED = "voice_ai_notice_accepted"
     }
 
     override fun getTheme(): Int = R.style.ThemeOverlay_TM_BottomSheet
@@ -183,6 +185,26 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
     }
 
     private fun requestMicrophonePermissionAndRecord() {
+        val ctx = requireContext()
+        val privacyPrefs = ctx.getSharedPreferences(PREFS_PRIVACY, android.content.Context.MODE_PRIVATE)
+        if (!privacyPrefs.getBoolean(KEY_VOICE_NOTICE_ACCEPTED, false)) {
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(ctx)
+                .setTitle("Voice AI Privacy Notice")
+                .setMessage(
+                    "To turn your speech into a structured task, your short voice recording (max 60s) is sent securely to Google Gemini for transcription and deleted immediately after processing."
+                )
+                .setPositiveButton("Continue") { _, _ ->
+                    privacyPrefs.edit().putBoolean(KEY_VOICE_NOTICE_ACCEPTED, true).apply()
+                    proceedWithMicrophonePermission()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            proceedWithMicrophonePermission()
+        }
+    }
+
+    private fun proceedWithMicrophonePermission() {
         val permission = android.Manifest.permission.RECORD_AUDIO
         if (ContextCompat.checkSelfPermission(requireContext(), permission)
             == PackageManager.PERMISSION_GRANTED) {
@@ -287,16 +309,18 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
     private var recordingAnimator: android.view.ViewPropertyAnimator? = null
 
     private fun startRecordingPulse() {
-        binding.layoutRecordingIndicator.alpha = 1f
+        val b = _binding ?: return
+        b.layoutRecordingIndicator.alpha = 1f
         fun pulse() {
+            val currentBinding = _binding ?: return
             if (viewModel.recordingState.value == RecordingState.Recording) {
-                recordingAnimator = binding.layoutRecordingIndicator.animate()
-                    .alpha(if (binding.layoutRecordingIndicator.alpha > 0.6f) 0.3f else 1f)
+                recordingAnimator = currentBinding.layoutRecordingIndicator.animate()
+                    .alpha(if (currentBinding.layoutRecordingIndicator.alpha > 0.6f) 0.3f else 1f)
                     .setDuration(600)
                     .withEndAction { pulse() }
                 recordingAnimator?.start()
             } else {
-                binding.layoutRecordingIndicator.alpha = 1f
+                currentBinding.layoutRecordingIndicator.alpha = 1f
             }
         }
         pulse()
@@ -305,7 +329,7 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
     private fun stopRecordingPulse() {
         recordingAnimator?.cancel()
         recordingAnimator = null
-        binding.layoutRecordingIndicator.alpha = 1f
+        _binding?.layoutRecordingIndicator?.alpha = 1f
     }
 
     private fun updateRecordingUI(state: RecordingState) {
@@ -355,9 +379,16 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
     }
 
     override fun onDestroyView() {
-        super.onDestroyView()
+        stopRecordingPulse()
+        _binding?.let { b ->
+            b.panelInput.animate().cancel()
+            b.panelLoading.animate().cancel()
+            b.panelPreview.animate().cancel()
+            b.cardUserSpeech.animate().cancel()
+        }
         stopSkeletonPulse()
         _binding = null
+        super.onDestroyView()
     }
 
     private fun populatePreview(task: GeneratedTask) {
@@ -437,10 +468,18 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
         }
 
         binding.btnEdit.setOnClickListener {
-            val formattedDesc = viewModel.buildFormattedDescription(task)
+            val formattedDesc = viewModel.buildFormattedDescription(task, includeChecklist = false)
             val intent = Intent(requireContext(), AddEditTaskActivity::class.java).apply {
                 putExtra("prefill_title", task.title)
                 putExtra("prefill_description", formattedDesc)
+                putStringArrayListExtra(
+                    com.aryanmaheshwari.taskmanager.utils.SubtaskIntentHelper.EXTRA_PREFILL_CHECKLIST_TEXTS,
+                    ArrayList(task.checklist.map { it.text })
+                )
+                putExtra(
+                    com.aryanmaheshwari.taskmanager.utils.SubtaskIntentHelper.EXTRA_PREFILL_CHECKLIST_CHECKED,
+                    task.checklist.map { it.isChecked }.toBooleanArray()
+                )
             }
             startActivity(intent)
             dismiss()
@@ -471,6 +510,8 @@ class AiTaskGeneratorBottomSheet : BottomSheetDialogFragment() {
 
     override fun onDismiss(dialog: android.content.DialogInterface) {
         super.onDismiss(dialog)
-        viewModel.resetState()
+        if (activity?.isChangingConfigurations != true) {
+            viewModel.resetState()
+        }
     }
 }
