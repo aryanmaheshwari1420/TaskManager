@@ -67,9 +67,9 @@ android {
         ?: System.getenv("GITHUB_RUN_NUMBER")?.let { baseVersionCode + it.toInt() }
         ?: baseVersionCode
 
-    val computedVersionName = project.findProperty("versionName")?.toString()
-        ?: System.getenv("VERSION_NAME")
-        ?: "1.0.10"
+    val computedVersionName = project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: "2.0.0"
 
     defaultConfig {
         applicationId = "com.aryanmaheshwari.taskmanager"
