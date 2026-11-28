@@ -62,7 +62,10 @@ class AiTaskRepository(private val geminiService: GeminiService = GeminiService(
      * - [Result.success] with the [GeneratedTask] on success.
      * - [Result.failure] with a user-friendly exception on any error.
      */
-    suspend fun generateTaskFromAudio(audioFile: File): Result<GeneratedTask> =
+    suspend fun generateTaskFromAudio(
+        audioFile: File,
+        deleteOnSuccess: Boolean = true
+    ): Result<GeneratedTask> =
         withContext(Dispatchers.IO) {
             try {
                 if (!audioFile.exists()) {
@@ -79,6 +82,13 @@ class AiTaskRepository(private val geminiService: GeminiService = GeminiService(
                 }
 
                 val task = geminiService.generateTaskFromAudio(audioFile)
+                if (deleteOnSuccess) {
+                    try {
+                        audioFile.delete()
+                    } catch (_: Exception) {
+                        // Ignore cleanup errors after successful processing
+                    }
+                }
                 Result.success(task)
             } catch (e: SocketTimeoutException) {
                 Result.failure(IOException("Request timed out. Please check your connection and try again."))
@@ -101,13 +111,6 @@ class AiTaskRepository(private val geminiService: GeminiService = GeminiService(
                 Result.failure(e)
             } catch (e: Exception) {
                 Result.failure(Exception("Failed to process voice input. Please try again.", e))
-            } finally {
-                // Clean up the audio file after processing
-                try {
-                    audioFile.delete()
-                } catch (e: Exception) {
-                    // Ignore cleanup errors
-                }
             }
         }
 }

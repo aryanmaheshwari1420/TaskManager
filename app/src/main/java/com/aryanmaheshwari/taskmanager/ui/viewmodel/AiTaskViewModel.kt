@@ -10,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import com.aryanmaheshwari.taskmanager.data.local.GeneratedTask
 import com.aryanmaheshwari.taskmanager.data.local.Task
 import com.aryanmaheshwari.taskmanager.data.local.TaskDatabase
+import com.aryanmaheshwari.taskmanager.data.local.TaskPriority
+import com.aryanmaheshwari.taskmanager.data.local.TaskSource
 import com.aryanmaheshwari.taskmanager.data.local.AiSnapshot
 import com.aryanmaheshwari.taskmanager.data.local.AiSnapshotDao
 import com.aryanmaheshwari.taskmanager.data.local.CategoryEntity
@@ -20,6 +22,7 @@ import com.aryanmaheshwari.taskmanager.data.repository.AiTaskRepository
 import com.aryanmaheshwari.taskmanager.data.repository.TaskRepository
 import com.aryanmaheshwari.taskmanager.utils.AudioRecorder
 import com.aryanmaheshwari.taskmanager.utils.NetworkMonitor
+import com.aryanmaheshwari.taskmanager.utils.TaskDateClassifier
 import com.aryanmaheshwari.taskmanager.utils.TaskPriorityResolver
 import com.aryanmaheshwari.taskmanager.utils.TaskDescriptionResolver
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +39,8 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
     private val aiRepository = AiTaskRepository()
     private val taskRepository: TaskRepository
     private val aiSnapshotDao: AiSnapshotDao
-    private val audioRecorder = AudioRecorder(application.cacheDir)
+    private val audioRecorder = AudioRecorder(application, application.cacheDir)
+    private val pendingVoiceDir = File(application.filesDir, "pending_voice")
 
     private val networkMonitor = NetworkMonitor(application)
     val isOnline: LiveData<Boolean> = networkMonitor.isOnline
@@ -55,7 +59,7 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val database = TaskDatabase.getDatabase(application)
-        taskRepository = TaskRepository(database.taskDao(), database.checklistItemDao())
+        taskRepository = TaskRepository(database)
         aiSnapshotDao = database.aiSnapshotDao()
         allAiSnapshots = aiSnapshotDao.getAllSnapshots()
     }
@@ -103,7 +107,16 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startRecording(): Boolean {
         Log.d(TAG, "Attempting to start recording...")
-        return if (audioRecorder.startRecording()) {
+        val started = audioRecorder.startRecording(
+            onMaxDurationReached = {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (_recordingState.value == RecordingState.Recording) {
+                        stopRecordingAndProcess()
+                    }
+                }
+            }
+        )
+        return if (started) {
             _recordingState.value = RecordingState.Recording
             true
         } else {
@@ -124,9 +137,16 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Offline-First Check: If offline, save recorded audio as a local pending voice draft
-        if (networkMonitor.isCurrentlyOnline() == false) {
-            saveOfflineDraft(prompt = "[Spoken request]", isVoice = true, audioPath = audioFile.absolutePath)
+        // Offline-First Check: If offline, move recorded audio to persistent filesDir and save pending draft
+        if (!networkMonitor.isCurrentlyOnline()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val persistedFile = persistPendingAudioFile(audioFile)
+                saveOfflineDraftInternal(
+                    prompt = "[Spoken request]",
+                    isVoice = true,
+                    audioPath = persistedFile.absolutePath
+                )
+            }
             return
         }
 
@@ -141,6 +161,9 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
                     _aiState.value = AiState.Success(task)
                 }
                 .onFailure { err ->
+                    withContext(Dispatchers.IO) {
+                        audioRecorder.deleteRecordingFile(audioFile)
+                    }
                     _recordingState.value = RecordingState.Error(err.message ?: "Failed to process audio.")
                     _aiState.value = AiState.Error(err.message ?: "Failed to generate task from audio.")
                 }
@@ -159,22 +182,45 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveOfflineDraft(prompt: String, isVoice: Boolean, audioPath: String?) {
         viewModelScope.launch(Dispatchers.IO) {
-            val placeholderTask = GeneratedTask(
-                title = if (isVoice) "Voice AI Request" else prompt.take(30).trim() + "...",
-                description = "Offline draft saved. Tap below to generate when back online.",
-                priority = TaskPriorityResolver.DEFAULT_PRIORITY,
-                category = null,
-                dueDate = "",
-                checklist = emptyList(),
-                transcript = if (isVoice) "[Audio recording queued]" else prompt
-            )
-            val snapshot = placeholderTask.toAiSnapshot(prompt, isVoice, audioPath, isPending = true)
-            aiSnapshotDao.insert(snapshot)
-            withContext(Dispatchers.Main) {
-                _aiState.value = AiState.Idle
-                _recordingState.value = RecordingState.Idle
-                Toast.makeText(getApplication(), "Offline: AI draft saved. Sync when online.", Toast.LENGTH_SHORT).show()
+            saveOfflineDraftInternal(prompt, isVoice, audioPath)
+        }
+    }
+
+    private suspend fun saveOfflineDraftInternal(prompt: String, isVoice: Boolean, audioPath: String?) {
+        val placeholderTask = GeneratedTask(
+            title = if (isVoice) "Voice AI Request" else prompt.take(30).trim() + "...",
+            description = "Offline draft saved. Tap below to generate when back online.",
+            priority = TaskPriorityResolver.DEFAULT_PRIORITY,
+            category = null,
+            dueDate = "",
+            checklist = emptyList(),
+            transcript = if (isVoice) "[Audio recording queued]" else prompt
+        )
+        val snapshot = placeholderTask.toAiSnapshot(prompt, isVoice, audioPath, isPending = true)
+        aiSnapshotDao.insert(snapshot)
+        withContext(Dispatchers.Main) {
+            _aiState.value = AiState.Idle
+            _recordingState.value = RecordingState.Idle
+            Toast.makeText(getApplication(), "Offline: AI draft saved. Sync when online.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun persistPendingAudioFile(tempFile: File): File {
+        if (!pendingVoiceDir.exists()) {
+            pendingVoiceDir.mkdirs()
+        }
+        val destFile = File(pendingVoiceDir, tempFile.name)
+        return try {
+            if (tempFile.renameTo(destFile)) {
+                destFile
+            } else {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+                destFile
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to move offline audio to filesDir, keeping temp path", e)
+            tempFile
         }
     }
 
@@ -203,37 +249,44 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun retryPendingSnapshot(snapshot: AiSnapshot, onConnectionError: () -> Unit) {
-        if (networkMonitor.isCurrentlyOnline() == false) {
+        if (!networkMonitor.isCurrentlyOnline()) {
             onConnectionError()
             return
         }
 
         _aiState.value = AiState.Loading
         viewModelScope.launch {
-            // Delete the pending snapshot once retrying starts to prevent duplicates
-            aiSnapshotDao.deleteById(snapshot.id)
-
             if (snapshot.isVoice && snapshot.audioFilePath != null) {
                 val audioFile = File(snapshot.audioFilePath)
-                if (audioFile.exists()) {
+                val fileExists = withContext(Dispatchers.IO) { audioFile.exists() }
+                if (fileExists) {
                     val result = aiRepository.generateTaskFromAudio(audioFile)
                     result
                         .onSuccess { task ->
+                            // Delete pending draft only after successful generation
+                            withContext(Dispatchers.IO) {
+                                aiSnapshotDao.deleteById(snapshot.id)
+                            }
                             insertAiSnapshot(task, task.transcript ?: snapshot.prompt, isVoice = true, audioPath = null)
                             _aiState.value = AiState.Success(task)
                         }
                         .onFailure { err ->
-                            // Restore draft on failure
-                            saveOfflineDraft(snapshot.prompt, isVoice = true, audioPath = snapshot.audioFilePath)
+                            // Keep the original pending snapshot and audio file intact for retry
                             _aiState.value = AiState.Error(err.message ?: "Failed to process audio.")
                         }
                 } else {
+                    withContext(Dispatchers.IO) {
+                        aiSnapshotDao.deleteById(snapshot.id)
+                    }
                     _aiState.value = AiState.Error("Audio file no longer exists.")
                 }
             } else {
                 val result = aiRepository.generateTask(snapshot.prompt)
                 result
                     .onSuccess { task ->
+                        withContext(Dispatchers.IO) {
+                            aiSnapshotDao.deleteById(snapshot.id)
+                        }
                         val taskWithTranscript = if (task.transcript.isNullOrBlank()) {
                             task.copy(transcript = snapshot.prompt)
                         } else {
@@ -243,8 +296,7 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
                         _aiState.value = AiState.Success(taskWithTranscript)
                     }
                     .onFailure { err ->
-                        // Restore draft on failure
-                        saveOfflineDraft(snapshot.prompt, isVoice = false, audioPath = null)
+                        // Keep the original pending snapshot intact for retry
                         _aiState.value = AiState.Error(err.message ?: "Failed to generate task.")
                     }
             }
@@ -271,11 +323,27 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                val formattedDesc = buildFormattedDescription(generated)
-                val task = Task(id = 0, title = generated.title, description = formattedDesc)
-                val checklistTexts = generated.checklist.map { it.text }
+                val now = System.currentTimeMillis()
+                val formattedDesc = buildFormattedDescription(generated, includeChecklist = false)
+                val resolvedPriorityLabel = TaskPriorityResolver.resolvePriority(generated.priority, generated.transcript)
+                val resolvedPriorityInt = TaskPriority.fromLabel(resolvedPriorityLabel)
+                val cleanDue = TaskDescriptionResolver.cleanText(generated.dueDate)
+                val parsedDueMillis = TaskDateClassifier.parseDueDateAtCreation(cleanDue, nowMillis = now)
+                val dueDateLabel = if (parsedDueMillis == null && cleanDue.isNotBlank()) cleanDue else null
 
-                taskRepository.insertTaskWithChecklist(task, checklistTexts)
+                val task = Task(
+                    id = 0,
+                    title = generated.title,
+                    description = formattedDesc,
+                    priority = resolvedPriorityInt,
+                    dueDateMillis = parsedDueMillis,
+                    dueDateLabel = dueDateLabel,
+                    source = TaskSource.AI_TEXT,
+                    createdAt = now,
+                    updatedAt = now
+                )
+
+                taskRepository.insertTaskWithChecklistItems(task, generated.checklist)
 
                 withContext(Dispatchers.Main) {
                     onComplete(true, null)
@@ -289,7 +357,10 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun buildFormattedDescription(generated: GeneratedTask): String {
+    fun buildFormattedDescription(
+        generated: GeneratedTask,
+        includeChecklist: Boolean = false
+    ): String {
         val cleanDesc = TaskDescriptionResolver.cleanText(generated.description)
         val priority = TaskPriorityResolver.resolvePriority(generated.priority, generated.transcript)
         return buildString {
@@ -308,7 +379,7 @@ class AiTaskViewModel(application: Application) : AndroidViewModel(application) 
             if (dueDate.isNotBlank()) {
                 append("Due: $dueDate\n")
             }
-            if (generated.checklist.isNotEmpty()) {
+            if (includeChecklist && generated.checklist.isNotEmpty()) {
                 append("\nChecklist:\n")
                 generated.checklist.forEach { append("• ${it.text}\n") }
             }

@@ -24,7 +24,7 @@ import com.aryanmaheshwari.taskmanager.utils.TaskDescriptionResolver
  * Supports both text and audio input.
  * Returns strongly-typed Kotlin models — no raw JSON leaks to upper layers.
  */
-class GeminiService(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
+open class GeminiService(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
 
     companion object {
         private const val TAG = "GeminiService"
@@ -117,7 +117,8 @@ class GeminiService(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
 
     private val okHttpClient: OkHttpClient by lazy {
         val logging = HttpLoggingInterceptor().apply {
-            level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BODY
+            redactHeader("x-goog-api-key")
+            level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
             else HttpLoggingInterceptor.Level.NONE
         }
         OkHttpClient.Builder()
@@ -143,7 +144,7 @@ class GeminiService(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
      * Generates a fully structured [GeneratedTask] from a user text prompt.
      * Throws descriptive exceptions on network or parsing failures.
      */
-    suspend fun generateTask(prompt: String): GeneratedTask {
+    open suspend fun generateTask(prompt: String): GeneratedTask {
         require(apiKey.isNotBlank()) {
             "Gemini API key is not configured. Add gemini.api.key to local.properties."
         }
@@ -178,7 +179,7 @@ class GeminiService(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
      * @throws IllegalStateException if Gemini returns empty response
      * @throws JSONException if response JSON is malformed
      */
-    suspend fun generateTaskFromAudio(audioFile: File): GeneratedTask {
+    open suspend fun generateTaskFromAudio(audioFile: File): GeneratedTask {
         require(apiKey.isNotBlank()) {
             "Gemini API key is not configured. Add gemini.api.key to local.properties."
         }

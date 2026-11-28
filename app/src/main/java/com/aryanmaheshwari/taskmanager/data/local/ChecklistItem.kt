@@ -1,5 +1,6 @@
 package com.aryanmaheshwari.taskmanager.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -24,5 +25,7 @@ data class ChecklistItem(
     val id: Int = 0,
     val taskId: Int,          // FK -> Task.id
     val text: String,
-    var isChecked: Boolean = false
+    var isChecked: Boolean = false,
+    @ColumnInfo(defaultValue = "0")
+    val position: Int = 0
 ) : Serializable
