@@ -71,6 +71,8 @@ class InteractiveSubtasksTest {
         }
 
         override fun getAllTasks(): LiveData<List<Task>> = MutableLiveData(store.tasks.toList())
+        override suspend fun getActiveTasksSync(): List<Task> =
+            store.tasks.filter { !it.isCompleted }.sortedByDescending { it.id }.map { it.copy() }
         override fun searchTasks(query: String): LiveData<List<Task>> = MutableLiveData(emptyList())
         override suspend fun countByTitle(title: String): Int = store.tasks.count { it.title == title }
 
@@ -150,6 +152,15 @@ class InteractiveSubtasksTest {
             }
             return MutableLiveData(grouped)
         }
+
+        override suspend fun getSubtaskProgressForAllTasksSync(): List<TaskSubtaskProgress> =
+            store.checklistItems.groupBy { it.taskId }.map { (taskId, items) ->
+                TaskSubtaskProgress(
+                    taskId = taskId,
+                    totalCount = items.size,
+                    completedCount = items.count { it.isChecked }
+                )
+            }
 
         override suspend fun deleteChecklistItemsForTask(taskId: Int) {
             store.checklistItems.removeAll { it.taskId == taskId }

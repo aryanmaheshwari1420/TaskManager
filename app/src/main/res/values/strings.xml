@@ -2,4 +2,18 @@
     <string name="app_name">TaskManager</string>
     <!-- Default Test Banner ID to prevent inflation errors before build-type ID is applied -->
     <string name="banner_ad_unit_id">ca-app-pub-3940256099942544/6300978111</string>
+
+    <!-- Home Screen Widget -->
+    <string name="widget_title">Task Manager</string>
+    <string name="widget_description">View pending tasks, check off completed items, and quick-add tasks from your home screen.</string>
+    <string name="widget_summary_all_caught_up">All caught up</string>
+    <string name="widget_quick_add_cd">Quick add task</string>
+    <string name="widget_complete_task_cd">Complete task</string>
+    <string name="widget_empty_title">All caught up!</string>
+    <string name="widget_empty_subtitle">Tap + to capture a new task</string>
+    <string name="widget_preview_summary">2 pending • 1 due today</string>
+    <string name="widget_preview_task_1">Review sprint deliverables</string>
+    <string name="widget_preview_meta_1">Today • ✓ 2/3</string>
+    <string name="widget_preview_task_2">Prepare weekly summary</string>
+    <string name="widget_preview_meta_2">Tomorrow</string>
 </resources>

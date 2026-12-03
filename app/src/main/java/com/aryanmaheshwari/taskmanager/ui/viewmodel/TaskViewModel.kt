@@ -380,6 +380,17 @@ class TaskViewModel internal constructor(
 
     // --- Existing Task CRUD ---
 
+    fun loadTaskById(taskId: Int, onResult: (Task?) -> Unit) = viewModelScope.launch(ioDispatcher) {
+        val loaded = try {
+            if (taskId > 0) repository.getTaskByIdSync(taskId) else null
+        } catch (_: Exception) {
+            null
+        }
+        withContext(mainDispatcher) {
+            onResult(loaded)
+        }
+    }
+
     fun delete(task: Task) = viewModelScope.launch(ioDispatcher) { repository.delete(task) }
 
     fun update(task: Task) = viewModelScope.launch(ioDispatcher) { repository.update(task) }

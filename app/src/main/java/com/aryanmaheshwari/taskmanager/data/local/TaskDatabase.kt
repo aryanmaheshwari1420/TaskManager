@@ -22,6 +22,17 @@ abstract class TaskDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: TaskDatabase? = null
 
+        /**
+         * Application-scoped post-commit hook triggered by [com.aryanmaheshwari.taskmanager.data.repository.TaskRepository]
+         * after successful Room writes so all repository instances share one widget refresh mechanism.
+         */
+        @Volatile
+        internal var onDataMutated: (() -> Unit)? = null
+
+        internal fun notifyDataMutated() {
+            onDataMutated?.invoke()
+        }
+
         private const val SEED_DEFAULT_CATEGORIES_SQL = """
             INSERT OR IGNORE INTO `category_table` (`name`, `colorHex`, `iconName`, `sortOrder`, `isDefault`) VALUES
                 ('Work',     '#14B8A6', 'work',     0, 1),

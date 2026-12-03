@@ -62,6 +62,17 @@ interface ChecklistItemDao {
     )
     fun getSubtaskProgressForAllTasks(): LiveData<List<TaskSubtaskProgress>>
 
+    @Query(
+        """
+        SELECT taskId,
+               COUNT(*) AS totalCount,
+               SUM(CASE WHEN isChecked = 1 THEN 1 ELSE 0 END) AS completedCount
+        FROM checklist_item_table
+        GROUP BY taskId
+        """
+    )
+    suspend fun getSubtaskProgressForAllTasksSync(): List<TaskSubtaskProgress>
+
     @Query("DELETE FROM checklist_item_table WHERE taskId = :taskId")
     suspend fun deleteChecklistItemsForTask(taskId: Int)
 }

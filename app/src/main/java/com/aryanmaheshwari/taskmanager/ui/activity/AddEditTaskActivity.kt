@@ -27,6 +27,7 @@ import com.aryanmaheshwari.taskmanager.utils.setCardFeedback
 import com.aryanmaheshwari.taskmanager.utils.setIconButtonFeedback
 import com.aryanmaheshwari.taskmanager.utils.TaskPriorityResolver
 import com.aryanmaheshwari.taskmanager.utils.TaskDescriptionResolver
+import com.aryanmaheshwari.taskmanager.widget.WidgetNavigation
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -73,61 +74,34 @@ class AddEditTaskActivity : AppCompatActivity() {
         // 1b. Setup Interactive Subtasks RecyclerView & inline add controls
         setupSubtasksSection()
 
-        // 2. Load Task details (if editing) or Prefill
+        // 2. Load Task details (by Serializable extra, canonical EXTRA_TASK_ID from widget, or Prefill)
         val task = intent.getSerializableExtra("task") as? Task
-        editingTask = task
-        task?.let {
-            taskId = it.id
-            binding.etTitle.setText(it.title)
-            
-            // Parse existing task metadata from description
-            val parsed = parseTaskDescription(it.description)
-            val legacyExtraction = SubtaskLegacyHelper.extractLegacyChecklist(parsed.cleanDescription)
-            if (legacyExtraction.hasLegacyChecklist) {
-                pendingLegacyChecklist = legacyExtraction.checklistItems
-                binding.etDescription.setText(legacyExtraction.cleanDescription)
-            } else {
-                binding.etDescription.setText(parsed.cleanDescription)
-            }
-            
-            selectedCategory = parsed.category
-            if (selectedCategory != null) {
-                binding.tvSelectedCategory.text = selectedCategory
-                binding.tvSelectedCategory.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            }
-            
-            selectedDueDateMillis = it.dueDateMillis
-                ?: TaskDateClassifier.parseAbsoluteDueDate(it.dueDateLabel)
-                ?: TaskDateClassifier.parseAbsoluteDueDate(parsed.dueDate)
-            selectedDueDate = when {
-                selectedDueDateMillis != null -> SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
-                    .format(java.util.Date(selectedDueDateMillis!!))
-                !it.dueDateLabel.isNullOrBlank() -> it.dueDateLabel
-                else -> parsed.dueDate
-            }
-            if (selectedDueDate != null) {
-                binding.tvSelectedDueDate.text = selectedDueDate
-                binding.tvSelectedDueDate.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            }
-            
-            selectedPriority = if (it.priority != TaskPriority.LOW) {
-                TaskPriority.toLabel(it.priority)
-            } else {
-                parsed.priority?.uppercase()
-            }
-            selectPriority(selectedPriority)
+        val hasTaskIdExtra = intent.hasExtra(WidgetNavigation.EXTRA_TASK_ID)
+        val requestedTaskId = intent.getIntExtra(
+            WidgetNavigation.EXTRA_TASK_ID,
+            WidgetNavigation.INVALID_TASK_ID
+        )
 
-            // Observe Room-backed subtasks for existing task (prefer Room rows; conservative fallback once)
-            observeExistingSubtasks(taskId)
-
-            // Setup Delete Task trigger shown on Screen C
-            binding.btnDelete.visibility = View.VISIBLE
-            binding.btnDelete.setOnClickListener {
-                viewModel.delete(task)
-                Toast.makeText(this, "Task deleted", Toast.LENGTH_SHORT).show()
+        if (task != null) {
+            bindExistingTask(task)
+        } else if (hasTaskIdExtra) {
+            if (requestedTaskId <= 0) {
+                Toast.makeText(this, "Task is no longer available.", Toast.LENGTH_SHORT).show()
                 finish()
+                return
             }
-        } ?: run {
+            binding.btnSave.isEnabled = false
+            viewModel.loadTaskById(requestedTaskId) { loadedTask ->
+                if (isFinishing || isDestroyed) return@loadTaskById
+                if (loadedTask == null) {
+                    Toast.makeText(this, "Task is no longer available.", Toast.LENGTH_SHORT).show()
+                    finish()
+                } else {
+                    binding.btnSave.isEnabled = true
+                    bindExistingTask(loadedTask)
+                }
+            }
+        } else {
             val prefillTitle = intent.getStringExtra("prefill_title")
             val prefillDesc = intent.getStringExtra("prefill_description")
             val prefillTexts = intent.getStringArrayListExtra(SubtaskIntentHelper.EXTRA_PREFILL_CHECKLIST_TEXTS)
@@ -336,6 +310,62 @@ class AddEditTaskActivity : AppCompatActivity() {
                     finish()
                 }
             }
+        }
+    }
+
+    // ---------- Existing Task Binding Helper ----------
+
+    private fun bindExistingTask(task: Task) {
+        editingTask = task
+        taskId = task.id
+        binding.etTitle.setText(task.title)
+
+        // Parse existing task metadata from description
+        val parsed = parseTaskDescription(task.description)
+        val legacyExtraction = SubtaskLegacyHelper.extractLegacyChecklist(parsed.cleanDescription)
+        if (legacyExtraction.hasLegacyChecklist) {
+            pendingLegacyChecklist = legacyExtraction.checklistItems
+            binding.etDescription.setText(legacyExtraction.cleanDescription)
+        } else {
+            binding.etDescription.setText(parsed.cleanDescription)
+        }
+
+        selectedCategory = parsed.category
+        if (selectedCategory != null) {
+            binding.tvSelectedCategory.text = selectedCategory
+            binding.tvSelectedCategory.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        }
+
+        selectedDueDateMillis = task.dueDateMillis
+            ?: TaskDateClassifier.parseAbsoluteDueDate(task.dueDateLabel)
+            ?: TaskDateClassifier.parseAbsoluteDueDate(parsed.dueDate)
+        selectedDueDate = when {
+            selectedDueDateMillis != null -> SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+                .format(java.util.Date(selectedDueDateMillis!!))
+            !task.dueDateLabel.isNullOrBlank() -> task.dueDateLabel
+            else -> parsed.dueDate
+        }
+        if (selectedDueDate != null) {
+            binding.tvSelectedDueDate.text = selectedDueDate
+            binding.tvSelectedDueDate.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        }
+
+        selectedPriority = if (task.priority != TaskPriority.LOW) {
+            TaskPriority.toLabel(task.priority)
+        } else {
+            parsed.priority?.uppercase()
+        }
+        selectPriority(selectedPriority)
+
+        // Observe Room-backed subtasks for existing task (prefer Room rows; conservative fallback once)
+        observeExistingSubtasks(taskId)
+
+        // Setup Delete Task trigger shown on Screen C
+        binding.btnDelete.visibility = View.VISIBLE
+        binding.btnDelete.setOnClickListener {
+            viewModel.delete(task)
+            Toast.makeText(this, "Task deleted", Toast.LENGTH_SHORT).show()
+            finish()
         }
     }
 
