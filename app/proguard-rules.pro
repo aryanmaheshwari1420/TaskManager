@@ -32,3 +32,7 @@
 # Gemini API Models (CRITICAL: Prevents R8 from renaming these)
 -keep class com.aryanmaheshwari.taskmanager.data.remote.** { *; }
 -keepclassmembers class com.aryanmaheshwari.taskmanager.data.remote.** { *; }
+
+# Home Screen Widget components
+-keep class com.aryanmaheshwari.taskmanager.widget.TaskWidgetProvider { *; }
+-keep class com.aryanmaheshwari.taskmanager.widget.TaskWidgetActionReceiver { *; }

@@ -26,6 +26,9 @@ interface TaskDao {
     @Query("SELECT * FROM task_table ORDER BY id DESC")
     fun getAllTasks(): LiveData<List<Task>>
 
+    @Query("SELECT * FROM task_table WHERE isCompleted = 0 ORDER BY id DESC")
+    suspend fun getActiveTasksSync(): List<Task>
+
     // % wildcards allow partial title match
     @Query("SELECT * FROM task_table WHERE title LIKE :query ORDER BY id DESC")
     fun searchTasks(query: String): LiveData<List<Task>>

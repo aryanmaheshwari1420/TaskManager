@@ -24,13 +24,15 @@ data class DeletedTaskSnapshot(
 class TaskRepository(
     private val taskDao: TaskDao,
     private val checklistItemDao: ChecklistItemDao,
-    private val runInTransaction: suspend (suspend () -> Any?) -> Any? = { it() }
+    private val runInTransaction: suspend (suspend () -> Any?) -> Any? = { it() },
+    private val onDataChanged: () -> Unit = {}
 ) {
 
     constructor(database: TaskDatabase) : this(
         taskDao = database.taskDao(),
         checklistItemDao = database.checklistItemDao(),
-        runInTransaction = { block -> database.withTransaction { block() } }
+        runInTransaction = { block -> database.withTransaction { block() } },
+        onDataChanged = { TaskDatabase.notifyDataMutated() }
     )
 
     @Suppress("UNCHECKED_CAST")
@@ -42,11 +44,22 @@ class TaskRepository(
     val allSubtaskProgress: LiveData<List<TaskSubtaskProgress>> =
         checklistItemDao.getSubtaskProgressForAllTasks()
 
-    suspend fun insert(task: Task) = taskDao.insertTask(task)
+    suspend fun getTaskByIdSync(taskId: Int): Task? = taskDao.getTaskByIdSync(taskId)
 
-    suspend fun update(task: Task) = taskDao.updateTask(task)
+    suspend fun insert(task: Task) {
+        taskDao.insertTask(task)
+        onDataChanged()
+    }
 
-    suspend fun delete(task: Task) = taskDao.deleteTask(task)
+    suspend fun update(task: Task) {
+        taskDao.updateTask(task)
+        onDataChanged()
+    }
+
+    suspend fun delete(task: Task) {
+        taskDao.deleteTask(task)
+        onDataChanged()
+    }
 
     fun searchTasks(query: String): LiveData<List<Task>> = taskDao.searchTasks(query)
 
@@ -58,8 +71,8 @@ class TaskRepository(
      * If checklist insertion fails, the entire transaction rolls back (no partial task saved).
      */
     suspend fun insertTaskWithChecklistItems(task: Task, items: List<ChecklistItem>): Long {
-        return executeInTransaction {
-            val newTaskId = taskDao.insertTaskReturningId(task)
+        val newTaskId = executeInTransaction {
+            val generatedId = taskDao.insertTaskReturningId(task)
             val sanitized = items
                 .mapNotNull { item ->
                     val trimmed = item.text.trim()
@@ -68,7 +81,7 @@ class TaskRepository(
                 .mapIndexed { index, (item, trimmed) ->
                     ChecklistItem(
                         id = 0,
-                        taskId = newTaskId.toInt(),
+                        taskId = generatedId.toInt(),
                         text = trimmed,
                         isChecked = item.isChecked,
                         position = index
@@ -77,8 +90,10 @@ class TaskRepository(
             if (sanitized.isNotEmpty()) {
                 checklistItemDao.insertChecklistItems(sanitized)
             }
-            newTaskId
+            generatedId
         }
+        onDataChanged()
+        return newTaskId
     }
 
     /**
@@ -100,7 +115,7 @@ class TaskRepository(
     suspend fun addChecklistItem(taskId: Int, text: String): Long? {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return null
-        return executeInTransaction {
+        val id = executeInTransaction {
             val nextPosition = checklistItemDao.getNextPositionForTask(taskId)
             checklistItemDao.insertChecklistItem(
                 ChecklistItem(
@@ -112,10 +127,13 @@ class TaskRepository(
                 )
             )
         }
+        onDataChanged()
+        return id
     }
 
     suspend fun toggleChecklistItem(itemId: Int, isChecked: Boolean) {
         checklistItemDao.toggleChecklistItem(itemId, isChecked)
+        onDataChanged()
     }
 
     /**
@@ -133,19 +151,26 @@ class TaskRepository(
                 checklistItemDao.updateChecklistItems(reindexed)
             }
         }
+        onDataChanged()
     }
 
     /**
      * Persists a new sequential order for subtasks of [taskId] inside a single transaction.
      */
     suspend fun reorderChecklistItems(taskId: Int, orderedItems: List<ChecklistItem>) {
-        executeInTransaction {
+        val changed = executeInTransaction {
             val updated = orderedItems
                 .filter { it.taskId == taskId }
                 .mapIndexed { index, item -> item.copy(position = index) }
             if (updated.isNotEmpty()) {
                 checklistItemDao.updateChecklistItems(updated)
+                true
+            } else {
+                false
             }
+        }
+        if (changed) {
+            onDataChanged()
         }
     }
 
@@ -156,7 +181,7 @@ class TaskRepository(
     suspend fun importLegacyChecklistIfEmpty(taskId: Int, checklistTexts: List<String>): Boolean {
         val cleaned = checklistTexts.map { it.trim() }.filter { it.isNotBlank() }
         if (cleaned.isEmpty()) return false
-        return executeInTransaction {
+        val imported = executeInTransaction {
             if (checklistItemDao.getCountForTask(taskId) > 0) {
                 false
             } else {
@@ -173,54 +198,73 @@ class TaskRepository(
                 true
             }
         }
+        if (imported) {
+            onDataChanged()
+        }
+        return imported
     }
 
     // --- Task Completion & Atomic Delete / Undo ---
 
     /**
      * Marks a task completed with [completedAt] without modifying any subtask checked states.
-     * Idempotent: completing an already completed task keeps it completed with a valid timestamp.
+     * Idempotent: completing an already completed task keeps it completed with a valid timestamp
+     * without emitting redundant change notifications.
      */
     suspend fun completeTask(
         taskId: Int,
         completedAt: Long = System.currentTimeMillis()
     ): Boolean {
-        return executeInTransaction {
+        var didMutate = false
+        val succeeded = executeInTransaction {
             val existing = taskDao.getTaskByIdSync(taskId) ?: return@executeInTransaction false
             if (existing.isCompleted && existing.completedAt != null) {
                 return@executeInTransaction true
             }
             val effectiveCompletedAt = existing.completedAt ?: completedAt
-            taskDao.updateTaskCompletion(
+            val rows = taskDao.updateTaskCompletion(
                 taskId = taskId,
                 isCompleted = true,
                 completedAt = effectiveCompletedAt,
                 updatedAt = completedAt
-            ) > 0
+            )
+            didMutate = rows > 0
+            didMutate
         }
+        if (didMutate) {
+            onDataChanged()
+        }
+        return succeeded
     }
 
     /**
      * Restores a completed task back to Active (`isCompleted = false`, `completedAt = null`)
      * without modifying any subtask checked states.
-     * Idempotent: restoring an already active task succeeds cleanly.
+     * Idempotent: restoring an already active task succeeds cleanly without redundant notifications.
      */
     suspend fun restoreTask(
         taskId: Int,
         updatedAt: Long = System.currentTimeMillis()
     ): Boolean {
-        return executeInTransaction {
+        var didMutate = false
+        val succeeded = executeInTransaction {
             val existing = taskDao.getTaskByIdSync(taskId) ?: return@executeInTransaction false
             if (!existing.isCompleted && existing.completedAt == null) {
                 return@executeInTransaction true
             }
-            taskDao.updateTaskCompletion(
+            val rows = taskDao.updateTaskCompletion(
                 taskId = taskId,
                 isCompleted = false,
                 completedAt = null,
                 updatedAt = updatedAt
-            ) > 0
+            )
+            didMutate = rows > 0
+            didMutate
         }
+        if (didMutate) {
+            onDataChanged()
+        }
+        return succeeded
     }
 
     /**
@@ -228,7 +272,7 @@ class TaskRepository(
      * the task (which cascades checklist deletion cleanly via SQLite FK).
      */
     suspend fun deleteTaskWithSnapshot(task: Task): DeletedTaskSnapshot {
-        return executeInTransaction {
+        val snapshot = executeInTransaction {
             val latestTask = taskDao.getTaskByIdSync(task.id) ?: task
             val subtasks = checklistItemDao.getChecklistItemsForTaskSync(latestTask.id)
                 .map { it.copy() }
@@ -239,6 +283,8 @@ class TaskRepository(
                 subtasks = subtasks
             )
         }
+        onDataChanged()
+        return snapshot
     }
 
     /**
@@ -247,7 +293,7 @@ class TaskRepository(
      * Rolls back the entire transaction if subtask restoration fails.
      */
     suspend fun restoreDeletedTask(snapshot: DeletedTaskSnapshot): Long {
-        return executeInTransaction {
+        val restoredId = executeInTransaction {
             val restoredTaskId = taskDao.insertTaskReturningId(snapshot.task)
             if (snapshot.subtasks.isNotEmpty()) {
                 val restoredSubtasks = snapshot.subtasks.map { item ->
@@ -257,5 +303,7 @@ class TaskRepository(
             }
             restoredTaskId
         }
+        onDataChanged()
+        return restoredId
     }
 }

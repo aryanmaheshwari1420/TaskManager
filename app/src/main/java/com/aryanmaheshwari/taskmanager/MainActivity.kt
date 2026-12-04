@@ -25,6 +25,9 @@ import com.aryanmaheshwari.taskmanager.utils.TaskFilterEngine
 import com.aryanmaheshwari.taskmanager.utils.TaskFilterState
 import com.aryanmaheshwari.taskmanager.utils.TaskViewCounts
 import com.aryanmaheshwari.taskmanager.utils.TaskViewFilter
+import com.aryanmaheshwari.taskmanager.widget.TaskWidgetProvider
+import com.aryanmaheshwari.taskmanager.widget.WidgetLaunchDestination
+import com.aryanmaheshwari.taskmanager.widget.WidgetNavigation
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.MobileAds
 import com.google.android.material.chip.Chip
@@ -48,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private val viewModel: TaskViewModel by viewModels()
     private lateinit var adapter: TaskAdapter
     private lateinit var networkMonitor: NetworkMonitor
+    private var pendingWidgetQuickAdd = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,6 +102,7 @@ class MainActivity : AppCompatActivity() {
             onEdit = { task ->
                 val intent = Intent(this, AddEditTaskActivity::class.java)
                 intent.putExtra("task", task)
+                intent.putExtra(WidgetNavigation.EXTRA_TASK_ID, task.id)
                 startActivity(intent)
             },
             onToggleComplete = { task ->
@@ -280,6 +285,10 @@ class MainActivity : AppCompatActivity() {
 
         viewModel.allTasks.observe(this) {
             updatePremiumUI()
+            if (pendingWidgetQuickAdd) {
+                pendingWidgetQuickAdd = false
+                openAddTaskFlow()
+            }
         }
 
         viewModel.uiEvent.observe(this) { event ->
@@ -311,25 +320,7 @@ class MainActivity : AppCompatActivity() {
 
         // 4. Command Dock - Add Task
         binding.btnDockAddTask.setOnClickListener {
-            if (viewModel.canAddTask()) {
-                startActivity(Intent(this, AddEditTaskActivity::class.java))
-            } else {
-                showPremiumExplanationDialog {
-                    Toast.makeText(this, "Loading ad...", Toast.LENGTH_SHORT).show()
-                    AdManager.showRewardedAd(
-                        activity = this,
-                        onUserEarnedReward = {
-                            viewModel.setPremiumForToday()
-                            updatePremiumUI()
-                            Toast.makeText(this, "Premium workspace unlocked!", Toast.LENGTH_LONG).show()
-                            startActivity(Intent(this, AddEditTaskActivity::class.java))
-                        },
-                        onAdDismissed = {
-                            // AdManager automatically preloads the next rewarded ad using applicationContext
-                        }
-                    )
-                }
-            }
+            openAddTaskFlow()
         }
 
         // 5. Reward Ad Integration
@@ -388,6 +379,65 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         })
+
+        // Handle widget launch actions on cold start (not on rotation/recreation)
+        if (savedInstanceState == null) {
+            handleWidgetIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWidgetIntent(intent)
+    }
+
+    private fun handleWidgetIntent(incomingIntent: Intent?) {
+        val destination = WidgetNavigation.resolveDestination(incomingIntent)
+        WidgetNavigation.clearWidgetExtras(incomingIntent)
+
+        when (destination) {
+            WidgetLaunchDestination.None -> Unit
+            is WidgetLaunchDestination.OpenTask -> {
+                val editIntent = Intent(this, AddEditTaskActivity::class.java).apply {
+                    putExtra(WidgetNavigation.EXTRA_TASK_ID, destination.taskId)
+                }
+                startActivity(editIntent)
+            }
+            WidgetLaunchDestination.QuickAdd -> {
+                if (viewModel.isPremium || viewModel.allTasks.value != null) {
+                    openAddTaskFlow()
+                } else {
+                    // Cold start: wait for initial Room allTasks emission to enforce free-tier limit accurately
+                    pendingWidgetQuickAdd = true
+                }
+            }
+            WidgetLaunchDestination.InvalidTask -> {
+                Toast.makeText(this, "Task is no longer available.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun openAddTaskFlow() {
+        if (viewModel.canAddTask()) {
+            startActivity(Intent(this, AddEditTaskActivity::class.java))
+        } else {
+            showPremiumExplanationDialog {
+                Toast.makeText(this, "Loading ad...", Toast.LENGTH_SHORT).show()
+                AdManager.showRewardedAd(
+                    activity = this,
+                    onUserEarnedReward = {
+                        viewModel.setPremiumForToday()
+                        updatePremiumUI()
+                        Toast.makeText(this, "Premium workspace unlocked!", Toast.LENGTH_LONG).show()
+                        startActivity(Intent(this, AddEditTaskActivity::class.java))
+                    },
+                    onAdDismissed = {
+                        // AdManager automatically preloads the next rewarded ad using applicationContext
+                    }
+                )
+            }
+        }
     }
 
     override fun onResume() {
@@ -396,6 +446,7 @@ class MainActivity : AppCompatActivity() {
             binding.adView.resume()
         }
         viewModel.refreshDateClassification()
+        TaskWidgetProvider.refreshIfDateOrTimezoneChanged(this)
         if (viewModel.checkAndResetInterstitialTrigger()) {
             AdManager.showInterstitialAd(this) {
                 // AdManager automatically preloads the next interstitial ad using applicationContext
