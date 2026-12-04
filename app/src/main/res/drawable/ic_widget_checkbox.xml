@@ -8,5 +8,5 @@
         android:fillColor="@android:color/transparent"
         android:pathData="M12,3.5A8.5,8.5 0 1,1 3.5,12A8.5,8.5 0 0,1 12,3.5Z"
         android:strokeWidth="2"
-        android:strokeColor="@color/primary" />
+        android:strokeColor="@color/widget_checkbox_stroke" />
 </vector>

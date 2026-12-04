@@ -5,15 +5,17 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
+import androidx.annotation.ColorRes
 import androidx.core.content.ContextCompat
+import androidx.core.os.BundleCompat
 import com.aryanmaheshwari.taskmanager.R
 import com.aryanmaheshwari.taskmanager.data.local.TaskDatabase
-import com.aryanmaheshwari.taskmanager.data.local.TaskPriority
-import com.aryanmaheshwari.taskmanager.utils.DueDateBucket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,8 +107,12 @@ class TaskWidgetProvider : AppWidgetProvider() {
             try {
                 getCoordinator(appContext).runSerialized {
                     val snapshot = loadSnapshot(appContext)
-                    val bounds = extractBounds(newOptions)
-                    val views = buildWidgetRemoteViews(appContext, appWidgetId, snapshot, bounds)
+                    val views = buildResponsiveWidgetRemoteViews(
+                        context = appContext,
+                        appWidgetId = appWidgetId,
+                        snapshot = snapshot,
+                        options = newOptions
+                    )
                     appWidgetManager.updateAppWidget(appWidgetId, views)
                     lastRenderedDateStamp = TaskWidgetScheduleHelper.currentDateTimezoneStamp()
                 }
@@ -214,8 +220,12 @@ class TaskWidgetProvider : AppWidgetProvider() {
             val snapshot = loadSnapshot(context)
             for (appWidgetId in appWidgetIds) {
                 val options = manager.getAppWidgetOptions(appWidgetId)
-                val bounds = extractBounds(options)
-                val views = buildWidgetRemoteViews(context, appWidgetId, snapshot, bounds)
+                val views = buildResponsiveWidgetRemoteViews(
+                    context = context,
+                    appWidgetId = appWidgetId,
+                    snapshot = snapshot,
+                    options = options
+                )
                 manager.updateAppWidget(appWidgetId, views)
             }
             lastRenderedDateStamp = TaskWidgetScheduleHelper.currentDateTimezoneStamp()
@@ -241,22 +251,113 @@ class TaskWidgetProvider : AppWidgetProvider() {
             )
         }
 
+        internal fun extractExplicitSizes(options: Bundle?): List<SizeF> {
+            if (options == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptyList()
+            val rawSizes = BundleCompat.getParcelableArrayList(
+                options,
+                AppWidgetManager.OPTION_APPWIDGET_SIZES,
+                SizeF::class.java
+            ) ?: return emptyList()
+            return rawSizes.filter { it.width > 0f && it.height > 0f }
+        }
+
+        /**
+         * Builds a responsive [RemoteViews] for a single widget instance:
+         * - API 31+ with valid `OPTION_APPWIDGET_SIZES`: maps each exact launcher [SizeF] via
+         *   `RemoteViews(Map<SizeF, RemoteViews>)`.
+         * - Fallback (API 24–30 or launchers without `OPTION_APPWIDGET_SIZES`): builds paired
+         *   landscape (`maxWidth` x `minHeight`) and portrait (`minWidth` x `maxHeight`) views via
+         *   `RemoteViews(landscape, portrait)` so portrait home screens never waste vertical space
+         *   and landscape views never clip rows.
+         */
+        internal fun buildResponsiveWidgetRemoteViews(
+            context: Context,
+            appWidgetId: Int,
+            snapshot: TaskWidgetSnapshot,
+            options: Bundle?
+        ): RemoteViews {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val explicitSizes = extractExplicitSizes(options)
+                if (explicitSizes.isNotEmpty()) {
+                    val viewMapping = LinkedHashMap<SizeF, RemoteViews>(explicitSizes.size)
+                    for (size in explicitSizes) {
+                        val sizeDp = WidgetSizeDp(
+                            widthDp = size.width.toInt(),
+                            heightDp = size.height.toInt()
+                        )
+                        viewMapping[size] = buildWidgetRemoteViewsForSize(
+                            context = context,
+                            appWidgetId = appWidgetId,
+                            snapshot = snapshot,
+                            size = sizeDp
+                        )
+                    }
+                    return RemoteViews(viewMapping)
+                }
+            }
+
+            val bounds = extractBounds(options)
+            val portraitSize = TaskWidgetRenderPlanner.resolvePortraitSizeDp(bounds)
+            val landscapeSize = TaskWidgetRenderPlanner.resolveLandscapeSizeDp(bounds)
+
+            if (portraitSize == landscapeSize) {
+                return buildWidgetRemoteViewsForSize(context, appWidgetId, snapshot, portraitSize)
+            }
+
+            val landscapeViews = buildWidgetRemoteViewsForSize(
+                context = context,
+                appWidgetId = appWidgetId,
+                snapshot = snapshot,
+                size = landscapeSize
+            )
+            val portraitViews = buildWidgetRemoteViewsForSize(
+                context = context,
+                appWidgetId = appWidgetId,
+                snapshot = snapshot,
+                size = portraitSize
+            )
+            return RemoteViews(landscapeViews, portraitViews)
+        }
+
         internal fun buildWidgetRemoteViews(
             context: Context,
             appWidgetId: Int,
             snapshot: TaskWidgetSnapshot,
             bounds: WidgetBoundsDp
-        ): RemoteViews {
-            val plan = TaskWidgetRenderPlanner.plan(snapshot, bounds)
-            val views = RemoteViews(context.packageName, R.layout.widget_task_list)
+        ): RemoteViews = buildWidgetRemoteViewsForSize(
+            context = context,
+            appWidgetId = appWidgetId,
+            snapshot = snapshot,
+            size = TaskWidgetRenderPlanner.resolvePortraitSizeDp(bounds)
+        )
 
-            // Header brand & summary
+        internal fun buildWidgetRemoteViewsForSize(
+            context: Context,
+            appWidgetId: Int,
+            snapshot: TaskWidgetSnapshot,
+            size: WidgetSizeDp
+        ): RemoteViews {
+            val plan = TaskWidgetRenderPlanner.planForSize(snapshot, size)
+            val containerLayout = if (plan.layoutMode == WidgetLayoutMode.COMPACT) {
+                R.layout.widget_task_list_compact
+            } else {
+                R.layout.widget_task_list
+            }
+            val rowLayout = if (plan.layoutMode == WidgetLayoutMode.COMPACT) {
+                R.layout.widget_task_row_compact
+            } else {
+                R.layout.widget_task_row
+            }
+            val views = RemoteViews(context.packageName, containerLayout)
+
+            // Header brand & summary (night-aware color binding on API 31+, resolved fallback on API 24–30)
             views.setTextViewText(R.id.tvWidgetSummary, plan.summaryText)
-            val summaryColor = ContextCompat.getColor(
-                context,
-                if (plan.isUrgentSummary) R.color.error else R.color.text_secondary
+            applyWidgetTextColor(
+                context = context,
+                views = views,
+                viewId = R.id.tvWidgetSummary,
+                colorRes = TaskWidgetStyleResolver.summaryTextColor(plan.isUrgentSummary)
             )
-            views.setTextColor(R.id.tvWidgetSummary, summaryColor)
 
             // Header title area -> open MainActivity
             views.setOnClickPendingIntent(
@@ -310,7 +411,12 @@ class TaskWidgetProvider : AppWidgetProvider() {
             )
 
             for (row in plan.displayedRows) {
-                val rowViews = buildTaskRowRemoteViews(context, appWidgetId, row)
+                val rowViews = buildTaskRowRemoteViews(
+                    context = context,
+                    appWidgetId = appWidgetId,
+                    row = row,
+                    rowLayout = rowLayout
+                )
                 views.addView(R.id.widgetTaskContainer, rowViews)
             }
 
@@ -337,41 +443,43 @@ class TaskWidgetProvider : AppWidgetProvider() {
         private fun buildTaskRowRemoteViews(
             context: Context,
             appWidgetId: Int,
-            row: TaskWidgetRow
+            row: TaskWidgetRow,
+            rowLayout: Int
         ): RemoteViews {
-            val rowViews = RemoteViews(context.packageName, R.layout.widget_task_row)
+            val rowViews = RemoteViews(context.packageName, rowLayout)
 
-            // Priority bar color
-            val priorityDrawable = when (row.priority) {
-                TaskPriority.URGENT, TaskPriority.HIGH -> R.drawable.bg_widget_priority_high
-                TaskPriority.MEDIUM -> R.drawable.bg_widget_priority_medium
-                else -> R.drawable.bg_widget_priority_low
-            }
-            rowViews.setImageViewResource(R.id.ivWidgetPriorityBar, priorityDrawable)
+            // Priority bar color (LOW=Green, MEDIUM=Amber, HIGH=Red, URGENT=Purple)
+            rowViews.setImageViewResource(
+                R.id.ivWidgetPriorityBar,
+                TaskWidgetStyleResolver.priorityBarDrawable(row.priority)
+            )
 
             // Task title
             rowViews.setTextViewText(R.id.tvWidgetTaskTitle, row.title)
 
-            // Optional due-date & subtask progress metadata row
+            // Optional due-date & subtask progress metadata pills
             val hasDue = !row.dueBadgeText.isNullOrBlank()
             val hasSubtasks = !row.subtaskProgressText.isNullOrBlank()
             if (hasDue || hasSubtasks) {
                 rowViews.setViewVisibility(R.id.layoutWidgetTaskMeta, View.VISIBLE)
 
                 if (hasDue) {
-                    rowViews.setViewVisibility(R.id.tvWidgetDueBadge, View.VISIBLE)
+                    rowViews.setViewVisibility(R.id.layoutWidgetDueContainer, View.VISIBLE)
                     rowViews.setTextViewText(R.id.tvWidgetDueBadge, row.dueBadgeText)
-                    val dueColorRes = when (row.dueDateBucket) {
-                        DueDateBucket.OVERDUE -> R.color.error
-                        DueDateBucket.TODAY -> R.color.primary
-                        else -> R.color.warning
-                    }
-                    rowViews.setTextColor(
+                    val dueStyle = TaskWidgetStyleResolver.dueBadgeStyle(row.dueDateBucket)
+                    applyWidgetTextColor(
+                        context = context,
+                        views = rowViews,
+                        viewId = R.id.tvWidgetDueBadge,
+                        colorRes = dueStyle.textColorRes
+                    )
+                    rowViews.setInt(
                         R.id.tvWidgetDueBadge,
-                        ContextCompat.getColor(context, dueColorRes)
+                        "setBackgroundResource",
+                        dueStyle.backgroundDrawableRes
                     )
                 } else {
-                    rowViews.setViewVisibility(R.id.tvWidgetDueBadge, View.GONE)
+                    rowViews.setViewVisibility(R.id.layoutWidgetDueContainer, View.GONE)
                 }
 
                 if (hasSubtasks) {
@@ -380,14 +488,19 @@ class TaskWidgetProvider : AppWidgetProvider() {
                         R.id.tvWidgetSubtaskBadge,
                         "✓ ${row.subtaskProgressText}"
                     )
-                    val subtaskColorRes = if (row.isAllSubtasksCompleted) {
-                        R.color.success
-                    } else {
-                        R.color.text_secondary
-                    }
-                    rowViews.setTextColor(
+                    val subtaskStyle = TaskWidgetStyleResolver.subtaskBadgeStyle(
+                        isAllCompleted = row.isAllSubtasksCompleted
+                    )
+                    applyWidgetTextColor(
+                        context = context,
+                        views = rowViews,
+                        viewId = R.id.tvWidgetSubtaskBadge,
+                        colorRes = subtaskStyle.textColorRes
+                    )
+                    rowViews.setInt(
                         R.id.tvWidgetSubtaskBadge,
-                        ContextCompat.getColor(context, subtaskColorRes)
+                        "setBackgroundResource",
+                        subtaskStyle.backgroundDrawableRes
                     )
                 } else {
                     rowViews.setViewVisibility(R.id.tvWidgetSubtaskBadge, View.GONE)
@@ -395,6 +508,16 @@ class TaskWidgetProvider : AppWidgetProvider() {
             } else {
                 rowViews.setViewVisibility(R.id.layoutWidgetTaskMeta, View.GONE)
             }
+
+            // Per-task accessible content descriptions
+            rowViews.setContentDescription(
+                R.id.btnWidgetCheck,
+                TaskWidgetStyleResolver.formatCompleteCheckboxDescription(row.title)
+            )
+            rowViews.setContentDescription(
+                R.id.layoutWidgetTaskBody,
+                TaskWidgetStyleResolver.formatTaskBodyDescription(row)
+            )
 
             // Checkbox click -> explicit Broadcast PendingIntent to TaskWidgetActionReceiver
             val completeRequestCode = WidgetNavigation.requestCodeForWidgetAction(
@@ -429,6 +552,30 @@ class TaskWidgetProvider : AppWidgetProvider() {
             )
 
             return rowViews
+        }
+
+        private fun applyWidgetTextColor(
+            context: Context,
+            views: RemoteViews,
+            viewId: Int,
+            @ColorRes colorRes: Int
+        ) {
+            TaskWidgetStyleResolver.applyDynamicTextColor(
+                sdkInt = Build.VERSION.SDK_INT,
+                viewId = viewId,
+                colorRes = colorRes,
+                applyNightAwareColorRes = { id, res ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        views.setColor(id, "setTextColor", res)
+                    }
+                },
+                applyLegacyColorInt = { id, colorInt ->
+                    views.setTextColor(id, colorInt)
+                },
+                resolveLegacyColorInt = { res ->
+                    ContextCompat.getColor(context, res)
+                }
+            )
         }
     }
 }
